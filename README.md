@@ -1,0 +1,62 @@
+# surrogate-report
+
+Evals are how you know your agent works, and the more traces you score, the more you know. But every score has a cost, whether it comes from an LLM judge, a decision model such as Jev, or a person, so most projects score only a sample. The scores from that sample are already paid for. Point this at a LangSmith project with online evaluators, and in a few minutes it trains a small model on those scores, called a surrogate, and tells you three things for each evaluator.
+
+1. **How well the scores extend to the rest of your traffic.** The surrogate is tested on conversations it never saw. The report shows how many more failures you find per trace reviewed by reviewing the highest predicted fail scores first, against picking at random, next to the most possible at that failure rate.
+2. **What drives the evaluator.** The trace measurements the surrogate relies on most, such as answer length, tool calls, or links, and whether more of each goes with a pass or a fail.
+3. **Checks on the evaluator.** Whether it passes errored traces or empty answers more often than real ones, gives the same verdict on every trace, or can barely be predicted from the trace at all.
+
+With `--write-back`, it writes a `predicted_<evaluator>` score to every trace the evaluator skipped, so every trace has a score you can filter, chart, and queue on in LangSmith like any other feedback.
+
+Nothing calls an LLM. Every measurement is read from the root trace, and the model is a gradient-boosted tree from scikit-learn.
+
+## Run it
+
+You need [uv](https://docs.astral.sh/uv/) and a LangSmith API key that can read the project.
+
+```bash
+git clone <this repo>
+cd evaluator-surrogates-quickstart
+uv sync
+export LANGSMITH_API_KEY=...        # and LANGSMITH_ENDPOINT if you are not on US SaaS
+uv run surrogate-report --project my-agent
+```
+
+The report is written to `reports/<project>-<date>.md`, and a summary is printed.
+
+```text
+evaluator     scored  fail rate  top 2%        top 5%        top 10%       AUC   note
+correctness   780     48%        1.9x of 2.1x  2.0x of 2.1x  2.0x of 2.1x  0.91
+satisfaction  780     7%         3.4x of 13.6x 3.5x of 13.6x 3.4x of 10.0x 0.82
+conciseness   2,100   45%        2.2x of 2.2x  2.2x of 2.2x  2.2x of 2.2x  0.92
+toxicity      2,000                                                              too few fails
+```
+
+The numbers above are illustrative. On a project with about 20,000 traces in the window, a run takes three to four minutes on a laptop.
+
+## Options
+
+| Option | What it does |
+| --- | --- |
+| `--days 30` | How far back to read |
+| `--max-traces 20000` | Most root traces to read, newest first. The report says when this cuts the window short |
+| `--evaluators a,b` | Only these feedback keys. By default, every key with at least 20 scores |
+| `--lower-is-better a,b` | Keys where a high score means a problem. Keys named after a problem, such as `pii_leakage` or `conversation_error`, are read that way already |
+| `--threshold 0.5` | The score that separates a pass from a fail. Set it for evaluators that score outside 0 to 1 |
+| `--write-back` | Write `predicted_<key>` feedback to traces the evaluator did not score. That is one feedback per trace, so on a busy project narrow it with `--evaluators` and `--max-traces` first |
+| `--out reports` | Where the report goes |
+
+## How it works
+
+1. **Read.** Root traces from the window, with their feedback. Each trace becomes one row of 19 measurements: message, tool call, tool result, and document counts, tokens, latency, question and answer length, an empty answer, and whether the answer has a link, code, a list, hedging, or a refusal.
+2. **Label.** Each evaluator's score becomes pass or fail at the threshold. Traces that ended in an error are set aside, because they are easy to find without a model.
+3. **Test.** Five-fold cross-validation grouped by thread, so every scored trace gets a fail score from a model that never saw its conversation. Lift, AUC, and permutation importance all come from those held-out scores.
+4. **Check.** Each evaluator's pass rate on errored traces and on empty answers.
+5. **Write back.** With `--write-back`, a model refit on every scored trace predicts the rest, written on the evaluator's own scale so a low score means a likely fail.
+
+## Reading the results
+
+- **Lift depends on how rare failures are.** When a third of traces fail, even a perfect ranking finds failures only about three times as fast as random review. Compare the lift with the maximum next to it, not with other evaluators.
+- **The drivers are associations, not causes.** If longer answers go with passes, test a change to answer length and measure again with the same evaluator.
+- **A surrogate that predicts its evaluator poorly is a finding in itself.** The evaluator may judge something these measurements do not capture, such as factual accuracy, or it may score similar traces inconsistently. Read a sample of its scores.
+- **Small label counts are noisy.** Below a few hundred scored traces, treat the numbers as a first look.

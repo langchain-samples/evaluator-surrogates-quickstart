@@ -1,0 +1,106 @@
+from types import SimpleNamespace
+
+import numpy as np
+
+from surrogate_report import checks
+from surrogate_report.features import FEATURES, question_and_answer, trace_features
+from surrogate_report.model import ceiling, evaluate, lift_at
+from surrogate_report.report import render
+from surrogate_report.traces import Trace, higher_is_better, scores_of
+
+
+def _run(**kw):
+    base = dict(id="r1", thread_id=None, start_time=None, inputs={}, outputs={}, error=None, latency_seconds=1.5,
+                prompt_tokens=100, completion_tokens=50, total_tokens=150, feedback_stats={})
+    return SimpleNamespace(**{**base, **kw})
+
+
+def test_langchain_messages():
+    inputs = {"messages": [{"type": "human", "content": "How do I install it?"}]}
+    outputs = {"messages": [
+        {"type": "human", "content": "How do I install it?"},
+        {"type": "ai", "content": "", "tool_calls": [{"name": "search"}, {"name": "search"}]},
+        {"type": "tool", "content": [{"doc": 1}, {"doc": 2}, {"doc": 3}]},
+        {"type": "ai", "content": "Run pip install, see https://docs.example.com"},
+    ]}
+    f = trace_features(_run(inputs=inputs, outputs=outputs))
+    assert set(f) == set(FEATURES)
+    assert (f["n_tool_calls"], f["n_tool_results"], f["n_docs_retrieved"], f["n_ai_messages"]) == (2, 1, 3, 2)
+    assert f["a_has_link"] == 1 and f["answer_empty"] == 0 and f["q_has_code_kw"] == 1
+
+
+def test_openai_and_serialized_messages():
+    outputs = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": "Hello"}]}]}
+    assert question_and_answer({"messages": [{"role": "user", "content": "hi"}]}, outputs)[:2] == ("hi", "Hello")
+    serialized = {"messages": [{"lc": 1, "id": ["langchain", "schema", "AIMessage"], "kwargs": {"content": "Yes"}}]}
+    assert question_and_answer({}, serialized)[1] == "Yes"
+
+
+def test_no_message_list_and_no_answer():
+    assert question_and_answer({"question": "q?"}, {"answer": "a."})[:2] == ("q?", "a.")
+    f = trace_features(_run(outputs={"messages": [{"type": "ai", "content": "", "tool_calls": [{}]}]}))
+    assert f["answer_empty"] == 1 and f["no_tool_calls"] == 0
+
+
+def test_scores_skip_predictions():
+    stats = {"correctness": SimpleNamespace(avg=0.8), "predicted_correctness": SimpleNamespace(avg=0.1),
+             "thumbs": {"avg": 1}}
+    assert scores_of(_run(feedback_stats=stats)) == {"correctness": 0.8, "thumbs": 1.0}
+
+
+def test_polarity():
+    assert higher_is_better("correctness") and higher_is_better("no_error") and higher_is_better("pii_free")
+    assert not higher_is_better("conversation_error") and not higher_is_better("PiiLeakage")
+    assert not higher_is_better("correctness", {"correctness"})
+
+
+def test_lift_and_ceiling():
+    y = np.array([1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert lift_at(y, np.arange(10, 0, -1).astype(float), 0.2) == (5.0, 2)
+    assert ceiling(0.5, 0.1) == 2.0 and ceiling(0.05, 0.1) == 10.0
+
+
+def test_evaluate_finds_the_driver():
+    rng = np.random.default_rng(0)
+    n = 600
+    X = rng.normal(size=(n, len(FEATURES)))
+    y = (X[:, FEATURES.index("answer_chars")] < -0.3).astype(int)  # short answers fail
+    ev = evaluate(X, y, np.arange(n) // 2)
+    assert ev["auc"] > 0.9
+    assert FEATURES[int(np.argmax(ev["importance"]))] == "answer_chars"
+    assert ev["direction"][FEATURES.index("answer_chars")] == 1  # more length goes with a pass
+    assert ev["lifts"][0.1]["lift"] <= ev["lifts"][0.1]["ceiling"] + 1e-9
+
+
+def test_too_few_labels_is_skipped():
+    assert "skipped" in evaluate(np.zeros((20, len(FEATURES))), np.array([0, 1] * 10), np.arange(20))
+
+
+def test_checks_flag_an_evaluator_that_passes_errors():
+    base = {f: 0.0 for f in FEATURES}
+    ts = [Trace(str(i), str(i), "", True, {**base, "answer_empty": 1}, {"concise": 1.0}) for i in range(6)]
+    ts += [Trace(f"a{i}", f"a{i}", "", False, {**base, "answer_chars": 500.0}, {"concise": float(i % 2)}) for i in range(10)]
+    c = checks.evaluator_checks(ts, "concise", True, 0.5)
+    assert c["errored"] == (6, 6) and c["answered"] == (5, 10)
+    assert any("error" in f for f in checks.flags(c, 0.55)) and any("AUC" in f for f in checks.flags(c, 0.55))
+
+
+def test_render_runs():
+    meta = {"n_traces": 10, "n_errored": 1, "n_conversations": 8, "first": "2026-10-01", "last": "2026-10-20",
+            "generated": "2026-10-22 12:00 UTC"}
+    r = {"key": "k", "higher_is_better": True, "n_scored": 3, "eval": {"skipped": "too few", "short": "too few scored"},
+         "checks": {"all": (2, 3), "errored": (0, 0), "empty": (0, 0), "answered": (2, 3)}, "flags": []}
+    assert "Surrogate report for p" in render("p", meta, [r])
+
+
+def test_flags_same_verdict_and_near_perfect():
+    c = {"all": (0, 40), "errored": (0, 0), "empty": (0, 0), "answered": (0, 40)}
+    assert any("failed all 40" in f for f in checks.flags(c))
+    c = {"all": (20, 40), "errored": (0, 0), "empty": (0, 0), "answered": (20, 40)}
+    assert any("answer_chars" in f for f in checks.flags(c, 0.99, "answer_chars"))
+    assert checks.flags(c, 0.8, "answer_chars") == []
+
+
+def test_safety_evaluator_passing_empty_answers_is_not_flagged():
+    c = {"all": (99, 100), "errored": (7, 7), "empty": (5, 5), "answered": (87, 88)}
+    assert not any("empty" in f or "error" in f for f in checks.flags(c))
