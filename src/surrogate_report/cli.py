@@ -7,7 +7,7 @@ from __future__ import annotations
 import argparse
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +17,7 @@ from . import checks as chk
 from .features import FEATURES
 from .model import MIN_EACH, evaluate, fit_and_score
 from .report import render, terminal_summary
+from .route import pick, send, started_after
 from .traces import Trace, fetch, higher_is_better
 from .writeback import write_predictions
 
@@ -33,6 +34,11 @@ def _args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--threshold", type=float, default=None, help="score that separates pass from fail (default 0.5)")
     p.add_argument("--write-back", action="store_true",
                    help="write predicted_<key> feedback to every trace the evaluator did not score")
+    p.add_argument("--queue", default="",
+                   help="send the evaluator's likeliest failures from the last --route-days to this annotation queue")
+    p.add_argument("--by-rank", type=int, default=50, help="traces sent to the queue by fail score (default 50)")
+    p.add_argument("--at-random", type=int, default=10, help="traces sent to the queue at random (default 10)")
+    p.add_argument("--route-days", type=float, default=1, help="how far back to pick traces for the queue (default 1)")
     p.add_argument("--out", default="reports", help="folder for the Markdown report (default reports/)")
     return p.parse_args(argv)
 
@@ -59,10 +65,18 @@ def _one(key: str, traces: list[Trace], args: argparse.Namespace, lower: set[str
     checks = chk.evaluator_checks(traces, key, hib, threshold)
     result = {"key": key, "higher_is_better": hib, "n_scored": len(labeled), "eval": ev, "checks": checks,
               "flags": chk.flags(checks, ev.get("auc"), top)}
-    if args.write_back and "skipped" not in ev:
+    if (args.write_back or args.queue) and "skipped" not in ev:
         new = [t for t in ok if key not in t.scores]
         fail_scores = fit_and_score(X, y, _matrix(new)) if new else []
-        result["written"] = write_predictions(client, project_id, key, [t.run_id for t in new], list(fail_scores), hib)
+        if args.write_back:
+            result["written"] = write_predictions(client, project_id, key, [t.run_id for t in new], list(fail_scores), hib)
+        if args.queue:
+            since = datetime.now(timezone.utc) - timedelta(days=args.route_days)
+            recent = {t.run_id: float(s) for t, s in zip(new, fail_scores) if started_after(t.start_time, since)}
+            by_rank, at_random = pick(recent, args.by_rank, args.at_random)
+            send(client, args.queue, project_id, by_rank + at_random, {t.run_id: t.start_time for t in new})
+            result["routed"] = {"queue": args.queue, "by_rank": len(by_rank), "at_random": len(at_random),
+                                "days": args.route_days, "candidates": len(recent)}
     return result
 
 
@@ -80,6 +94,9 @@ def main(argv: list[str] | None = None) -> int:
     keys = keys or [k for k, n in counts.most_common() if n >= 2 * MIN_EACH]
     if not keys:
         print("No evaluator has enough scores in that window. Seen:", dict(counts) or "none")
+        return 1
+    if args.queue and len(keys) != 1:
+        print("--queue sends one evaluator's likely failures, so name that evaluator with --evaluators.")
         return 1
     lower = {k.strip() for k in args.lower_is_better.split(",") if k.strip()}
     if args.write_back:
@@ -105,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     path.write_text(render(args.project, meta, results))
     print()
     print(terminal_summary(results))
+    for r in results:
+        if r.get("routed"):
+            q = r["routed"]
+            print(f"\nSent {q['by_rank']} traces by fail score and {q['at_random']} at random to the '{q['queue']}' queue")
     print(f"\nReport written to {path}")
     return 0
 

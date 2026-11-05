@@ -6,6 +6,7 @@ from surrogate_report import checks
 from surrogate_report.features import FEATURES, question_and_answer, trace_features
 from surrogate_report.model import ceiling, evaluate, lift_at
 from surrogate_report.report import render
+from surrogate_report.route import pick, send, started_after
 from surrogate_report.traces import Trace, higher_is_better, scores_of
 
 
@@ -104,3 +105,32 @@ def test_flags_same_verdict_and_near_perfect():
 def test_safety_evaluator_passing_empty_answers_is_not_flagged():
     c = {"all": (99, 100), "errored": (7, 7), "empty": (5, 5), "answered": (87, 88)}
     assert not any("empty" in f or "error" in f for f in checks.flags(c))
+
+
+def test_pick_ranks_then_samples_the_rest():
+    scores = {f"r{i}": i / 100 for i in range(100)}
+    by_rank, at_random = pick(scores, 5, 3, seed=0)
+    assert by_rank == ["r99", "r98", "r97", "r96", "r95"]
+    assert len(at_random) == 3 and not set(at_random) & set(by_rank)
+    assert pick({"a": 0.9}, 5, 3) == (["a"], [])
+
+
+def test_send_uses_run_keys_and_reuses_a_queue():
+    calls = []
+    queue = SimpleNamespace(id="q1")
+    client = SimpleNamespace(
+        list_annotation_queues=lambda **k: iter([queue]),
+        create_annotation_queue=lambda **k: (_ for _ in ()).throw(AssertionError("should reuse the queue")),
+        add_runs_to_annotation_queue=lambda qid, **k: calls.append((qid, k)),
+    )
+    send(client, "Likely failures", "p1", ["a"], {"a": "2026-11-05T10:00:00+00:00"})
+    assert calls == [("q1", {"runs": [{"run_id": "a", "session_id": "p1", "start_time": "2026-11-05T10:00:00+00:00"}]})]
+
+
+def test_started_after_handles_zones():
+    from datetime import datetime, timezone
+    since = datetime(2026, 11, 5, tzinfo=timezone.utc)
+    assert started_after("2026-11-05T01:00:00", since)
+    assert started_after("2026-11-05T01:00:00+00:00", since)
+    assert not started_after("2026-11-04T23:00:00+00:00", since)
+    assert not started_after("", since)

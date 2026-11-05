@@ -79,6 +79,12 @@ def _section(r: dict, n_ok: int) -> str:
     lines += [f"- {f}" for f in r["flags"]] + ([""] if r["flags"] else [])
     if r.get("written") is not None:
         lines += [f"**Write-back.** Wrote `predicted_{key}` to {r['written']:,} traces the evaluator did not score.", ""]
+    if r.get("routed"):
+        q = r["routed"]
+        days = f"{q['days']:g} day{'' if q['days'] == 1 else 's'}"
+        lines += [f"**Review queue.** Of {q['candidates']:,} traces from the last {days} that the evaluator did not score, "
+                  f"sent the {q['by_rank']:,} with the highest fail scores and {q['at_random']:,} more at random to the "
+                  f"`{q['queue']}` annotation queue.", ""]
     return "\n".join(lines)
 
 

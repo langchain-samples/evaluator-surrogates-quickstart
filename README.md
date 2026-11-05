@@ -8,6 +8,12 @@ Evals are how you know your agent works, and the more traces you score, the more
 
 With `--write-back`, it writes a `predicted_<evaluator>` score to every trace the evaluator skipped, so every trace has a score you can filter, chart, and queue on in LangSmith like any other feedback.
 
+With `--queue`, it sends the traces from the last day that the evaluator skipped and that are most likely to fail to an annotation queue, plus a few at random, so reviewers start with the likely failures and still see some of what the ranking misses.
+
+```bash
+uv run surrogate-report --project my-agent --evaluators correctness --queue "Likely failures" --by-rank 50 --at-random 10
+```
+
 Nothing calls an LLM. Every measurement is read from the root trace, and the model is a gradient-boosted tree from scikit-learn.
 
 ## Run it
@@ -44,6 +50,10 @@ The numbers above are illustrative. On a project with about 20,000 traces in the
 | `--lower-is-better a,b` | Keys where a high score means a problem. Keys named after a problem, such as `pii_leakage` or `conversation_error`, are read that way already |
 | `--threshold 0.5` | The score that separates a pass from a fail. Set it for evaluators that score outside 0 to 1 |
 | `--write-back` | Write `predicted_<key>` feedback to traces the evaluator did not score. That is one feedback per trace, so on a busy project narrow it with `--evaluators` and `--max-traces` first |
+| `--queue NAME` | Send likely failures to this annotation queue, creating it if needed. Needs exactly one key in `--evaluators` |
+| `--by-rank 50` | How many traces go to the queue by fail score, highest first |
+| `--at-random 10` | How many more go to the queue at random from the rest |
+| `--route-days 1` | How far back to pick traces for the queue |
 | `--out reports` | Where the report goes |
 
 ## How it works
@@ -53,6 +63,7 @@ The numbers above are illustrative. On a project with about 20,000 traces in the
 3. **Test.** Five-fold cross-validation grouped by thread, so every scored trace gets a fail score from a model that never saw its conversation. Lift, AUC, and permutation importance all come from those held-out scores.
 4. **Check.** Each evaluator's pass rate on errored traces and on empty answers.
 5. **Write back.** With `--write-back`, a model refit on every scored trace predicts the rest, written on the evaluator's own scale so a low score means a likely fail.
+6. **Queue.** With `--queue`, the same refit model ranks the traces from the last `--route-days` that the evaluator skipped and did not error. The highest fail scores go to the annotation queue, then a random sample of the rest.
 
 ## Reading the results
 
