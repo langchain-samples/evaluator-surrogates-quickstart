@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 from langsmith import Client
 
+from . import ls_runs
+
 
 def started_after(start_time: str, since: datetime) -> bool:
     """Whether an ISO start time is at or after ``since``, treating a time without a zone as UTC."""
@@ -31,7 +33,8 @@ def send(client: Client, queue_name: str, project_id: str, run_ids: list[str], s
     """Add the runs to the named annotation queue, creating the queue if it does not exist."""
     queue = next(client.list_annotation_queues(name=queue_name), None) or client.create_annotation_queue(name=queue_name)
     if run_ids:
-        client.add_runs_to_annotation_queue(
+        ls_runs.add_runs_to_queue(
+            client,
             queue.id,
             runs=[{"run_id": r, "session_id": project_id, "start_time": start_times[r]} for r in run_ids],
         )

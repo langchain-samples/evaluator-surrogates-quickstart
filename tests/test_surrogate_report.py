@@ -37,6 +37,15 @@ def test_openai_and_serialized_messages():
     assert question_and_answer({}, serialized)[1] == "Yes"
 
 
+def test_serialized_message_chunks():
+    # LangChain JS agents that stream save their answers as AIMessageChunk
+    chunk = {"lc": 1, "id": ["langchain_core", "messages", "AIMessageChunk"],
+             "kwargs": {"content": [{"index": 0, "type": "text", "text": "Done"}], "tool_calls": []}}
+    outputs = {"messages": [{"lc": 1, "id": ["langchain_core", "messages", "HumanMessage"], "kwargs": {"content": "go"}}, chunk]}
+    question, answer, msgs = question_and_answer({}, outputs)
+    assert (question, answer) == ("go", "Done") and msgs[-1]["type"] == "ai"
+
+
 def test_no_message_list_and_no_answer():
     assert question_and_answer({"question": "q?"}, {"answer": "a."})[:2] == ("q?", "a.")
     f = trace_features(_run(outputs={"messages": [{"type": "ai", "content": "", "tool_calls": [{}]}]}))
@@ -118,13 +127,18 @@ def test_pick_ranks_then_samples_the_rest():
 def test_send_uses_run_keys_and_reuses_a_queue():
     calls = []
     queue = SimpleNamespace(id="q1")
+
+    async def create(queue_id, **k):
+        calls.append((queue_id, k))
+
     client = SimpleNamespace(
         list_annotation_queues=lambda **k: iter([queue]),
         create_annotation_queue=lambda **k: (_ for _ in ()).throw(AssertionError("should reuse the queue")),
-        add_runs_to_annotation_queue=lambda qid, **k: calls.append((qid, k)),
+        annotation_queues=SimpleNamespace(items=SimpleNamespace(create=create)),
     )
     send(client, "Likely failures", "p1", ["a"], {"a": "2026-11-05T10:00:00+00:00"})
-    assert calls == [("q1", {"runs": [{"run_id": "a", "session_id": "p1", "start_time": "2026-11-05T10:00:00+00:00"}]})]
+    item = {"item_type": "RUN", "run_id": "a", "project_id": "p1", "start_time": "2026-11-05T10:00:00+00:00"}
+    assert calls == [("q1", {"items": [item]})]
 
 
 def test_started_after_handles_zones():

@@ -49,7 +49,8 @@ def _message(m: Any) -> dict | None:
         return None
     if isinstance(m.get("kwargs"), dict):  # serialized LangChain message
         cls = (m.get("id") or [""])[-1]
-        m = {**m["kwargs"], "type": m["kwargs"].get("type") or cls.replace("Message", "").lower()}
+        cls = cls.removesuffix("Chunk").removesuffix("Message")  # AIMessageChunk is an AI message
+        m = {**m["kwargs"], "type": m["kwargs"].get("type") or cls.lower()}
     kind = m.get("type") or m.get("role") or ""
     kind = _ROLES.get(kind, kind)
     extra = m.get("additional_kwargs") or {}
