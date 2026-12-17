@@ -49,7 +49,7 @@ conciseness   2,100   45%        2.2x of 2.2x  2.2x of 2.2x  2.2x of 2.2x  0.92
 toxicity      2,000                                                              too few fails
 ```
 
-The numbers above are illustrative. On a project with about 20,000 traces in the window, a run takes three to four minutes on a laptop.
+The numbers above are illustrative. On a project with about 20,000 traces in the window, a run takes about four minutes on a laptop, and about seven with `--map`.
 
 ## Options
 
@@ -70,7 +70,7 @@ The numbers above are illustrative. On a project with about 20,000 traces in the
 
 ## How it works
 
-1. **Read.** Root traces from the window, with their feedback. Each trace becomes one row of 19 measurements: message, tool call, tool result, and document counts, tokens, latency, question and answer length, an empty answer, and whether the answer has a link, code, a list, hedging, or a refusal.
+1. **Read.** Root traces from the window, with their feedback, a day at a time, newest first. A long read slows down page by page until LangSmith times out, so a day that times out is read again in halves, down to an hour, before the run stops with a message. Each trace becomes one row of 19 measurements: message, tool call, tool result, and document counts, tokens, latency, question and answer length, an empty answer, and whether the answer has a link, code, a list, hedging, or a refusal.
 2. **Label.** Each evaluator's score becomes pass or fail at the threshold. Traces that ended in an error are set aside, because they are easy to find without a model.
 3. **Test.** Five-fold cross-validation grouped by thread, so every scored trace gets a fail score from a model that never saw its conversation. Lift, AUC, and permutation importance all come from those held-out scores.
 4. **Check.** Each evaluator's pass rate on errored traces and on empty answers.

@@ -42,25 +42,81 @@ class Trace:
     answer: str = ""
 
 
-def fetch(client: Client, project_id: str, days: int, max_traces: int) -> list[Trace]:
-    """Up to ``max_traces`` root traces from the last ``days`` days, newest first. Each run is
-    reduced to its measurements and the start of its question and answer as it arrives, so
-    the full trace text is never all held at once."""
+WINDOW = timedelta(days=1)  # read the project a day at a time; long reads slow down page by page
+MIN_WINDOW = timedelta(hours=1)  # a window that keeps timing out is split down to this size
+RETRIES = 3  # tries for a window that times out at the smallest size
+PAGE_SIZE = 500
 
-    async def run() -> list[Trace]:
-        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        traces = []
-        async for r in client.runs.query(
-            project_ids=[project_id], is_root=True, min_start_time=since, selects=SELECTS, page_size=500
-        ):
+
+class _Enough(Exception):
+    """Stops the read once max_traces have been read."""
+
+
+def _transient(e: Exception) -> bool:
+    """A server timeout, a dropped connection, or a rate limit, which a retry can get past."""
+    status = getattr(e, "status_code", None) or getattr(getattr(e, "response", None), "status_code", None)
+    return (isinstance(status, int) and (status >= 500 or status == 429)) or \
+        type(e).__name__ in {"APITimeoutError", "APIConnectionError", "TimeoutError"}
+
+
+def fetch(client: Client, project_id: str, days: int, max_traces: int, pause: float = 2.0) -> list[Trace]:
+    """Up to ``max_traces`` root traces from the last ``days`` days, newest first.
+
+    One query over a long window slows down page by page until the server times out, so the
+    window is read a day at a time. A day that still times out is read again in halves, down
+    to an hour, and an hour is tried a few times before giving up. Each run is reduced to its
+    measurements and the start of its question and answer as it arrives, so the full trace
+    text is never all held at once."""
+    traces: list[Trace] = []
+    seen: set[str] = set()  # a window read again after a timeout returns some runs twice
+
+    async def window(lo: datetime, hi: datetime) -> None:
+        async for r in client.runs.query(project_ids=[project_id], is_root=True, min_start_time=lo.isoformat(),
+                                         max_start_time=hi.isoformat(), selects=SELECTS, page_size=PAGE_SIZE):
+            if str(r.id) in seen:
+                continue
+            seen.add(str(r.id))
             traces.append(to_trace(r))
             if len(traces) % 5000 == 0:
                 print(f"    {len(traces):,} traces read", flush=True)
             if len(traces) >= max_traces:
-                break
-        return traces
+                raise _Enough
 
-    return asyncio.run(run())
+    async def read(lo: datetime, hi: datetime) -> None:
+        for attempt in range(RETRIES):
+            try:
+                await window(lo, hi)
+                return
+            except _Enough:
+                raise
+            except Exception as e:
+                if not _transient(e):
+                    raise
+                if hi - lo > MIN_WINDOW:
+                    mid = lo + (hi - lo) / 2
+                    await read(mid, hi)  # newer half first, to keep the newest-first order
+                    await read(lo, mid)
+                    return
+                if attempt + 1 == RETRIES:
+                    raise RuntimeError(
+                        f"LangSmith kept timing out reading traces from {lo:%Y-%m-%d %H:%M} to {hi:%H:%M} UTC "
+                        f"({type(e).__name__}). Try again in a few minutes, or lower --days or --max-traces.") from e
+                await asyncio.sleep(pause * (attempt + 1))
+
+    async def run() -> None:
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(days=days)
+        hi = now
+        while hi > since:
+            lo = max(since, hi - WINDOW)
+            await read(lo, hi)
+            hi = lo
+
+    try:
+        asyncio.run(run())
+    except _Enough:
+        pass
+    return traces
 
 
 def scores_of(run: Any) -> dict[str, float]:

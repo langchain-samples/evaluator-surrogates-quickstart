@@ -239,3 +239,69 @@ def test_cluster_keeps_small_tight_groups_apart_from_anomalies():
 def test_a_small_share_does_not_read_as_none():
     from surrogate_report.report import _pct
     assert _pct(0) == "0%" and _pct(3 / 5314) == "under 1%" and _pct(0.012) == "1%"
+
+
+class _Timeout(Exception):
+    status_code = 504
+
+
+def _fake_project(n_days=5, per_day=24, fail_ago=()):
+    """A client whose runs.query serves runs an hour apart, newest first, and times out once,
+    after a few runs, on any window that contains a time fail_ago before now."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    fail_first = [now - ago for ago in fail_ago]
+    runs = [_run(id=f"r{i}", start_time=now - timedelta(minutes=30) - timedelta(hours=i)) for i in range(n_days * per_day)]
+    failed, calls = set(), []
+
+    def query(project_ids, is_root, min_start_time, max_start_time, selects, page_size):
+        lo, hi = datetime.fromisoformat(min_start_time), datetime.fromisoformat(max_start_time)
+        calls.append(hi - lo)
+
+        async def gen():
+            inside = [r for r in runs if lo <= r.start_time <= hi]
+            for j, r in enumerate(inside):
+                bad = [t for t in fail_first if lo <= t <= hi and t not in failed]
+                if bad and j == 2:
+                    failed.update(bad)
+                    raise _Timeout("deadline exceeded")
+                yield r
+        return gen()
+
+    return SimpleNamespace(runs=SimpleNamespace(query=query)), runs, calls
+
+
+def test_fetch_reads_day_by_day_newest_first():
+    from datetime import timedelta
+    from surrogate_report.traces import fetch
+    client, runs, calls = _fake_project()
+    traces = fetch(client, "p", days=5, max_traces=10_000)
+    assert [t.run_id for t in traces] == [r.id for r in runs]
+    assert len(calls) == 5 and all(c <= timedelta(days=1) for c in calls)
+    assert [t.run_id for t in fetch(client, "p", days=5, max_traces=30)] == [r.id for r in runs[:30]]
+
+
+def test_fetch_splits_a_window_that_times_out_and_reads_each_run_once():
+    from datetime import timedelta
+    from surrogate_report.traces import fetch
+    client, runs, calls = _fake_project(fail_ago=[timedelta(days=2, hours=5)])
+    traces = fetch(client, "p", days=5, max_traces=10_000, pause=0)
+    ids = [x.run_id for x in traces]
+    assert len(ids) == len(set(ids)) == len(runs)  # nothing lost, nothing twice
+    assert ids == [r.id for r in runs]  # and still newest first
+    assert any(c < timedelta(days=1) for c in calls)  # the day that timed out was read in halves
+
+
+def test_fetch_gives_up_with_a_clear_message():
+    import pytest
+    from surrogate_report import traces as tr
+
+    def query(**kw):
+        async def gen():
+            raise _Timeout("deadline exceeded")
+            yield
+        return gen()
+
+    client = SimpleNamespace(runs=SimpleNamespace(query=query))
+    with pytest.raises(RuntimeError, match="kept timing out"):
+        tr.fetch(client, "p", days=1, max_traces=100, pause=0)
