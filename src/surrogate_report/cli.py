@@ -14,9 +14,10 @@ import numpy as np
 from langsmith import Client
 
 from . import checks as chk
+from . import tracemap
 from .features import FEATURES
 from .model import MIN_EACH, evaluate, fit_and_score
-from .report import render, terminal_summary
+from .report import map_section, render, terminal_summary
 from .route import pick, send, started_after
 from .traces import Trace, fetch, higher_is_better
 from .writeback import write_predictions
@@ -39,6 +40,8 @@ def _args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--by-rank", type=int, default=50, help="traces sent to the queue by fail score (default 50)")
     p.add_argument("--at-random", type=int, default=10, help="traces sent to the queue at random (default 10)")
     p.add_argument("--route-days", type=float, default=1, help="how far back to pick traces for the queue (default 1)")
+    p.add_argument("--map", action="store_true",
+                   help="map the traffic into clusters and write an HTML map next to the report (needs the map extra)")
     p.add_argument("--out", default="reports", help="folder for the Markdown report (default reports/)")
     return p.parse_args(argv)
 
@@ -82,6 +85,9 @@ def _one(key: str, traces: list[Trace], args: argparse.Namespace, lower: set[str
 
 def main(argv: list[str] | None = None) -> int:
     args = _args(argv)
+    if args.map and (need := tracemap.missing()):
+        print(need)
+        return 1
     client = Client()
     project = client.read_project(project_name=args.project)
     print(f"Reading up to {args.max_traces:,} root traces from the last {args.days} days of {args.project}", flush=True)
@@ -119,13 +125,31 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{re.sub(r'[^A-Za-z0-9_.-]+', '-', args.project)}-{meta['generated'][:10]}.md"
-    path.write_text(render(args.project, meta, results))
+    extra, trace_map, map_path = "", None, path.with_name(path.stem + "-map.html")
+    if args.map:
+        print("Mapping the traffic", flush=True)
+        threshold = DEFAULT_THRESHOLD if args.threshold is None else args.threshold
+        # only the evaluators the report could model, so the map's fail columns match its table
+        evaluators = [(r["key"], r["higher_is_better"], threshold) for r in results
+                      if "skipped" not in r["eval"]]
+        trace_map = tracemap.build(traces, evaluators)
+        if trace_map:
+            tracemap.write_html(trace_map, map_path, args.project)
+        extra = map_section(trace_map, map_path.name)
+    path.write_text(render(args.project, meta, results, extra))
     print()
     print(terminal_summary(results))
     for r in results:
         if r.get("routed"):
             q = r["routed"]
             print(f"\nSent {q['by_rank']} traces by fail score and {q['at_random']} at random to the '{q['queue']}' queue")
+    if trace_map:
+        n_out = next((c["n"] for c in trace_map["clusters"] if c["id"] == -1), 0)
+        n_clusters = sum(c["id"] != -1 for c in trace_map["clusters"])
+        print(f"\nMapped {trace_map['n']:,} traces into {n_clusters} clusters, with {n_out:,} in no cluster. "
+              f"Map written to {map_path}")
+    elif args.map:
+        print("\nToo few traces with a question to draw a map.")
     print(f"\nReport written to {path}")
     return 0
 

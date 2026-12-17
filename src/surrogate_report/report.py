@@ -88,7 +88,78 @@ def _section(r: dict, n_ok: int) -> str:
     return "\n".join(lines)
 
 
-def render(project: str, meta: dict, results: list[dict]) -> str:
+MAX_MAP_EVALUATORS = 4
+EXAMPLE_CHARS = 80
+
+
+def _cell(text: str) -> str:
+    """Text that is safe inside a Markdown table cell."""
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def map_section(m: dict | None, map_file: str) -> str:
+    """The trace map: clusters, how much of each the evaluators scored and failed, and the
+    blind spots, anomalies, and drift worth a look."""
+    if m is None:
+        return "## Trace map\n\nToo few traces with a question to draw a map.\n"
+    named = [c for c in m["clusters"] if c["id"] != -1]
+    outliers = next((c for c in m["clusters"] if c["id"] == -1), None)
+    totals = {}
+    for c in m["clusters"]:
+        for k, (_, s) in c["fails"].items():
+            totals[k] = totals.get(k, 0) + s
+    keys = sorted(totals, key=lambda k: -totals[k])[:MAX_MAP_EVALUATORS]
+
+    def fails(c: dict, k: str) -> str:
+        f, s = c["fails"][k]
+        return f"{_pct(f / s)} of {s:,}" if s else "none scored"
+
+    left_off = f" ({m['n_no_question']:,} with no question left off)" if m["n_no_question"] else ""
+    lines = [
+        "## Trace map",
+        "",
+        f"{m['n']:,} traces are on the map{left_off}, in {len(named)} clusters. Similar traces sit close together, "
+        "judged by the same measurements the surrogates use and a local embedding of the question and answer, so "
+        f"similar questions land apart when the agent handled them differently. The interactive map is in `{map_file}`.",
+        "",
+        "Fails counts the scored traces in each cluster that did not error and that the evaluator failed. Recent "
+        "share is the cluster's share of the newest quarter of the window.",
+        "",
+        _table(["Cluster", "Traces", "Share", "Recent share", "Scored", *[f"{k} fails" for k in keys]],
+               [[str(c["id"]) if c["id"] != -1 else "None", f"{c['n']:,}", _pct(c["share"]), _pct(c["share_recent"]),
+                 f"{c['scored']:,}", *[fails(c, k) for k in keys]] for c in m["clusters"]]),
+        "",
+        _table(["Cluster", "Keywords", "How the agent handled it", "Question nearest the middle"],
+               [[str(c["id"]), _cell(", ".join(c["keywords"])) or "none", c["behaviour"],
+                 _cell(c["example"][:EXAMPLE_CHARS])] for c in named]),
+        "",
+        "**What to look at**",
+        "",
+    ]
+    by_id = {c["id"]: c for c in m["clusters"]}
+    blind = [f"cluster {i} is {_pct(by_id[i]['share'])} of traces and {_pct(by_id[i]['scored'] / by_id[i]['n'])} "
+             f"of it was scored" for i in m["blind_spots"]]
+    lines.append("- **Blind spots.** " + (_sentence("; ".join(blind)) + f", against {_pct(m['scored_share'])} "
+                 "overall. Score more of these before trusting the pass rates there." if blind else
+                 "No cluster of 2% of traffic or more is scored at less than half the overall rate."))
+    if outliers:
+        lines.append(f"- **Anomalies.** {outliers['n']:,} traces ({_pct(outliers['share'])}) are in no cluster. "
+                     "The surrogate has seen few traces like them, so send them to human review whatever their "
+                     "fail score.")
+    moved = [f"cluster {i} went from {_pct(by_id[i]['share_early'])} to {_pct(by_id[i]['share_recent'])}"
+             if i != -1 else f"traces in no cluster went from {_pct(by_id[i]['share_early'])} to "
+             f"{_pct(by_id[i]['share_recent'])}" for i in m["drift"]]
+    lines.append("- **Drift.** " + (_sentence("; ".join(moved)) + " of traces in the newest quarter of the window. "
+                 "A shift like this moves an evaluator's average score without any change to the agent." if moved else
+                 "No cluster's share moved by 3 points and half again between the newest quarter and the rest."))
+    return "\n".join(lines) + "\n"
+
+
+def render(project: str, meta: dict, results: list[dict], extra: str = "") -> str:
     n_ok = meta["n_traces"] - meta["n_errored"]
     window = (f"Read the newest {meta['n_traces']:,} root traces, from {meta['first']} to {meta['last']}, which is "
               f"less than the {meta['days']} days asked for. Raise --max-traces to cover more."
@@ -115,7 +186,7 @@ def render(project: str, meta: dict, results: list[dict]) -> str:
         "",
         f"Generated {meta['generated']} by surrogate-report.",
     ]
-    return "\n".join(head + [_section(r, n_ok) for r in results] + tail) + "\n"
+    return "\n".join(head + [_section(r, n_ok) for r in results] + ([extra] if extra else []) + tail) + "\n"
 
 
 def terminal_summary(results: list[dict]) -> str:

@@ -11,6 +11,17 @@ dependencies = [
     "scikit-learn>=1.5,<1.8",
 ]
 
+[project.optional-dependencies]
+# The trace map (--map): UMAP lays traces out on a flat map, and model2vec is a small local
+# text embedding. Clustering uses scikit-learn's HDBSCAN, already a dependency.
+# tokenizers is model2vec's own dependency, capped because 1.0 removed get_vocab, which
+# model2vec 0.9 calls when it loads a model.
+map = [
+    "umap-learn>=0.5.7,<0.6",
+    "model2vec>=0.6,<0.10",
+    "tokenizers>=0.20,<1",
+]
+
 [project.scripts]
 surrogate-report = "surrogate_report.cli:main"
 

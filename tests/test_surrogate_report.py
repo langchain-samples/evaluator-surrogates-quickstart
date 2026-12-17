@@ -148,3 +148,75 @@ def test_started_after_handles_zones():
     assert started_after("2026-11-05T01:00:00+00:00", since)
     assert not started_after("2026-11-04T23:00:00+00:00", since)
     assert not started_after("", since)
+
+
+def _mapped(i, group, start, scores=None, error=False):
+    f = {k: 0.0 for k in FEATURES}
+    f.update(n_tool_calls=float(group * 3), answer_chars=100.0 + 400 * group, total_tokens=1000.0 * (group + 1))
+    return Trace(f"r{i}", f"r{i}", start, error, f, scores or {}, question=f"question about topic{group} item{i}",
+                 answer=f"answer {group}")
+
+
+def test_trace_keeps_the_start_of_its_text():
+    from surrogate_report.traces import TEXT_CHARS, to_trace
+    inputs = {"messages": [{"type": "human", "content": "q" * (TEXT_CHARS + 50)}]}
+    outputs = {"messages": [{"type": "ai", "content": "an answer"}]}
+    t = to_trace(_run(inputs=inputs, outputs=outputs))
+    assert len(t.question) == TEXT_CHARS and t.answer == "an answer"
+
+
+def test_map_space_gives_each_block_half_the_distance():
+    from surrogate_report.tracemap import space
+    rng = np.random.default_rng(0)
+    S = rng.normal(size=(300, len(FEATURES)))
+    S[:, 0] = rng.integers(0, 5000, 300)  # a token count
+    S[:, 1] = 1.0  # a constant column carries nothing
+    S[:5, 2] = np.nan
+    E = rng.normal(size=(300, 16)) + 3  # related text points the same way
+    X = space(S, E)
+    k = len(FEATURES) - 1
+    spread = lambda B: float(((B - B.mean(axis=0)) ** 2).sum(axis=1).mean())
+    assert abs(spread(X[:, :k]) - 0.5) < 0.01 and abs(spread(X[:, k:]) - 0.5) < 1e-6  # missing values sit at the average
+    assert not np.isnan(X).any()
+
+
+def test_summarise_finds_blind_spots_and_drift():
+    from surrogate_report.tracemap import summarise
+    traces, labels = [], []
+    for i in range(80):  # cluster 1, scored, spread over the window
+        traces.append(_mapped(i, 0, f"2026-10-{1 + i % 28:02d}", {"correct": float(i % 4 != 0)}))
+        labels.append(1)
+    for i in range(80, 110):  # cluster 2, never scored, mostly at the end of the window
+        traces.append(_mapped(i, 1, "2026-10-29" if i < 105 else "2026-10-02"))
+        labels.append(2)
+    for i in range(110, 115):
+        traces.append(_mapped(i, 2, "2026-10-15"))
+        labels.append(-1)
+    m = summarise(traces, np.array(labels), [("correct", True, 0.5)])
+    by_id = {c["id"]: c for c in m["clusters"]}
+    assert by_id[1]["fails"]["correct"] == (20, 80) and by_id[2]["fails"]["correct"] == (0, 0)
+    assert m["blind_spots"] == [2] and 2 in m["drift"]
+    assert [c["id"] for c in m["clusters"]] == [1, 2, -1]  # outliers last
+
+
+def test_build_maps_separate_groups(tmp_path):
+    import pytest
+    pytest.importorskip("umap")
+    from surrogate_report import tracemap
+    from surrogate_report.report import map_section
+    rng = np.random.default_rng(1)
+    traces = [_mapped(i, i % 3, f"2026-10-{1 + i % 28:02d}", {"correct": float(rng.random() > 0.3)}) for i in range(240)]
+
+    def fake_embed(texts):
+        groups = np.array([int(t.split("topic")[1][0]) for t in texts])
+        return np.eye(3)[groups] * 5 + rng.normal(scale=0.1, size=(len(texts), 3))
+
+    m = tracemap.build(traces, [("correct", True, 0.5)], embed_fn=fake_embed)
+    named = [c for c in m["clusters"] if c["id"] != -1]
+    assert len(named) >= 3 and sum(c["n"] for c in named) >= 0.8 * len(traces)
+    path = tmp_path / "map.html"
+    tracemap.write_html(m, path, "test <project>")
+    page = path.read_text()
+    assert "Trace map, test &lt;project&gt;" in page and '"clusters"' in page
+    assert "## Trace map" in map_section(m, "map.html") and "correct fails" in map_section(m, "map.html")
+    assert "Too few" in map_section(None, "map.html")

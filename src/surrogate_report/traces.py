@@ -10,7 +10,7 @@ from typing import Any
 
 from langsmith import Client
 
-from .features import trace_features
+from .features import question_and_answer, trace_features
 
 SELECTS = [
     "ID",
@@ -25,6 +25,7 @@ SELECTS = [
     "TOTAL_TOKENS",
     "FEEDBACK_STATS",
 ]
+TEXT_CHARS = 1000  # question and answer text kept per trace, for the trace map
 PREDICTED_PREFIX = "predicted_"  # keys this tool writes back, never trained on
 _PROBLEM_WORDS = ("error", "leak", "pii", "toxic", "harm", "unsafe", "jailbreak")
 
@@ -37,11 +38,14 @@ class Trace:
     error: bool
     features: dict[str, float]
     scores: dict[str, float] = field(default_factory=dict)
+    question: str = ""
+    answer: str = ""
 
 
 def fetch(client: Client, project_id: str, days: int, max_traces: int) -> list[Trace]:
     """Up to ``max_traces`` root traces from the last ``days`` days, newest first. Each run is
-    reduced to its measurements as it arrives, so the trace text is never all held at once."""
+    reduced to its measurements and the start of its question and answer as it arrives, so
+    the full trace text is never all held at once."""
 
     async def run() -> list[Trace]:
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -74,6 +78,7 @@ def scores_of(run: Any) -> dict[str, float]:
 
 def to_trace(run: Any) -> Trace:
     start = getattr(run, "start_time", None)
+    question, answer, _ = question_and_answer(getattr(run, "inputs", None), getattr(run, "outputs", None))
     return Trace(
         run_id=str(run.id),
         group=str(getattr(run, "thread_id", None) or run.id),
@@ -81,6 +86,8 @@ def to_trace(run: Any) -> Trace:
         error=bool(getattr(run, "error", None)),
         features=trace_features(run),
         scores=scores_of(run),
+        question=question[:TEXT_CHARS],
+        answer=answer[:TEXT_CHARS],
     )
 
 
