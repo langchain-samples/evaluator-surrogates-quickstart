@@ -11,7 +11,7 @@ FEW_SCORED = 200
 
 
 def _pct(x: float) -> str:
-    return f"{100 * x:.0f}%"
+    return "under 1%" if 0 < x < 0.005 else f"{100 * x:.0f}%"  # a few traces should not read as none
 
 
 def _lift_cell(lifts: dict, b: float) -> str:
@@ -107,7 +107,12 @@ def map_section(m: dict | None, map_file: str) -> str:
     if m is None:
         return "## Trace map\n\nToo few traces with a question to draw a map.\n"
     named = [c for c in m["clusters"] if c["id"] != -1]
+    n_small = sum(c.get("small", False) for c in named)
     outliers = next((c for c in m["clusters"] if c["id"] == -1), None)
+
+    def name(c: dict) -> str:
+        return "None" if c["id"] == -1 else f"{c['id']} (small)" if c.get("small") else str(c["id"])
+
     totals = {}
     for c in m["clusters"]:
         for k, (_, s) in c["fails"].items():
@@ -122,19 +127,23 @@ def map_section(m: dict | None, map_file: str) -> str:
     lines = [
         "## Trace map",
         "",
-        f"{m['n']:,} traces are on the map{left_off}, in {len(named)} clusters. Similar traces sit close together, "
+        f"{m['n']:,} traces are on the map{left_off}, in {len(named) - n_small} clusters"
+        + (f" and {n_small} small groups" if n_small else "") + ". Similar traces sit close together, "
         "judged by the same measurements the surrogates use and a local embedding of the question and answer, so "
         f"similar questions land apart when the agent handled them differently. The interactive map is in `{map_file}`.",
         "",
         "Fails counts the scored traces in each cluster that did not error and that the evaluator failed. Recent "
-        "share is the cluster's share of the newest quarter of the window.",
+        "share is the cluster's share of the newest quarter of the window."
+        + (" Small groups hold under 2% of traces each, such as the same greeting or an empty input sent many times, "
+           "and come from a second pass over the traces the clusters left out. None is traces unlike any of them."
+           if n_small else ""),
         "",
         _table(["Cluster", "Traces", "Share", "Recent share", "Scored", *[f"{k} fails" for k in keys]],
-               [[str(c["id"]) if c["id"] != -1 else "None", f"{c['n']:,}", _pct(c["share"]), _pct(c["share_recent"]),
+               [[name(c), f"{c['n']:,}", _pct(c["share"]), _pct(c["share_recent"]),
                  f"{c['scored']:,}", *[fails(c, k) for k in keys]] for c in m["clusters"]]),
         "",
         _table(["Cluster", "Keywords", "How the agent handled it", "Question nearest the middle"],
-               [[str(c["id"]), _cell(", ".join(c["keywords"])) or "none", c["behaviour"],
+               [[name(c), _cell(", ".join(c["keywords"])) or "none", c["behaviour"],
                  _cell(c["example"][:EXAMPLE_CHARS])] for c in named]),
         "",
         "**What to look at**",
@@ -147,11 +156,12 @@ def map_section(m: dict | None, map_file: str) -> str:
                  "overall. Score more of these before trusting the pass rates there." if blind else
                  "No cluster of 2% of traffic or more is scored at less than half the overall rate."))
     if outliers:
-        lines.append(f"- **Anomalies.** {outliers['n']:,} traces ({_pct(outliers['share'])}) are in no cluster. "
+        lines.append(f"- **Anomalies.** {outliers['n']:,} traces ({_pct(outliers['share'])}) are unlike any cluster"
+                     + (" or small group" if n_small else "") + ". "
                      "The surrogate has seen few traces like them, so send them to human review whatever their "
                      "fail score.")
     moved = [f"cluster {i} went from {_pct(by_id[i]['share_early'])} to {_pct(by_id[i]['share_recent'])}"
-             if i != -1 else f"traces in no cluster went from {_pct(by_id[i]['share_early'])} to "
+             if i != -1 else f"traces unlike any cluster went from {_pct(by_id[i]['share_early'])} to "
              f"{_pct(by_id[i]['share_recent'])}" for i in m["drift"]]
     lines.append("- **Drift.** " + (_sentence("; ".join(moved)) + " of traces in the newest quarter of the window. "
                  "A shift like this moves an evaluator's average score without any change to the agent." if moved else

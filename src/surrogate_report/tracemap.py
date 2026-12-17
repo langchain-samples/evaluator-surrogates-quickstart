@@ -29,6 +29,8 @@ RECENT_SHARE = 0.25  # drift compares the newest quarter of the window with the 
 DRIFT_POINTS = 0.03  # a cluster's share must move by at least 3 points...
 DRIFT_RATIO = 1.5  # ...and by at least half again, up or down, to count as drift
 BLIND_MIN_SHARE = 0.02  # clusters smaller than this are too small to call a blind spot
+MAIN_MIN_SHARE = 1 / 50  # a cluster in the first pass holds at least 2% of traces
+SMALL_MIN_SHARE = 1 / 200  # a small group in the second pass holds at least 0.5%
 SEED = 42
 
 Evaluator = tuple[str, bool, float]  # feedback key, higher is better, pass threshold
@@ -92,14 +94,33 @@ def layout(X: np.ndarray) -> np.ndarray:
         return reducer.fit_transform(X)
 
 
-def cluster(xy: np.ndarray) -> np.ndarray:
-    """A cluster number per trace, 1 for the largest, and -1 for traces in no cluster."""
+def _hdbscan(xy: np.ndarray, min_size: int) -> np.ndarray:
+    """HDBSCAN labels renumbered 0, 1, ... by size, largest first, and -1 for no cluster."""
     from sklearn.cluster import HDBSCAN
 
-    raw = HDBSCAN(min_cluster_size=max(10, len(xy) // 50), min_samples=5).fit_predict(xy)
+    if len(xy) <= min_size:
+        return np.full(len(xy), -1)
+    raw = HDBSCAN(min_cluster_size=min_size, min_samples=5).fit_predict(xy)
     sizes = {c: int((raw == c).sum()) for c in set(raw.tolist()) - {-1}}
-    rank = {c: i + 1 for i, c in enumerate(sorted(sizes, key=lambda c: -sizes[c]))}
+    rank = {c: i for i, c in enumerate(sorted(sizes, key=lambda c: -sizes[c]))}
     return np.array([rank.get(c, -1) for c in raw.tolist()])
+
+
+def cluster(xy: np.ndarray) -> tuple[np.ndarray, int]:
+    """A cluster number per trace, and how many clusters came from the first pass.
+
+    The first pass finds clusters of at least 2% of traces, numbered from 1 by size. Chat
+    traffic also holds tight groups smaller than that, such as the same greeting or an empty
+    input sent many times, which the first pass leaves out. A second pass over the traces left
+    out numbers those groups after the clusters, so -1 marks only traces unlike any group."""
+    n = len(xy)
+    labels = _hdbscan(xy, max(10, int(n * MAIN_MIN_SHARE))) + 1
+    labels[labels == 0] = -1
+    n_main = int(labels.max()) if (labels > 0).any() else 0
+    left = np.flatnonzero(labels == -1)
+    small = _hdbscan(xy[left], max(10, int(n * SMALL_MIN_SHARE)))
+    labels[left[small >= 0]] = small[small >= 0] + n_main + 1
+    return labels, n_main
 
 
 def keywords(questions: Sequence[str], labels: np.ndarray, top: int = 4) -> dict[int, list[str]]:
@@ -155,10 +176,11 @@ def _nearest_question(xy: np.ndarray, idx: np.ndarray, questions: Sequence[str])
 
 
 def summarise(traces: Sequence[Trace], labels: np.ndarray, evaluators: Sequence[Evaluator],
-              xy: np.ndarray | None = None) -> dict:
+              xy: np.ndarray | None = None, n_main: int | None = None) -> dict:
     """Per-cluster sizes, scored counts, failure rates, and drift, plus the clusters that
     look like blind spots or drift. Failure rates count scored traces that did not error,
-    the same traces the surrogates train on."""
+    the same traces the surrogates train on. Clusters numbered above n_main are the small
+    groups from the second pass."""
     labels = np.asarray(labels)
     n = len(traces)
     order = np.argsort([t.start_time for t in traces], kind="stable")
@@ -177,6 +199,7 @@ def summarise(traces: Sequence[Trace], labels: np.ndarray, evaluators: Sequence[
             fails[key] = (sum(not chk.passed(v, hib, threshold) for v in s), len(s))
         clusters.append({
             "id": int(c),
+            "small": n_main is not None and int(c) > n_main,
             "n": int(len(idx)),
             "share": len(idx) / n,
             "share_early": float((labels[~recent] == c).mean()) if (~recent).any() else 0.0,
@@ -211,8 +234,8 @@ def build(traces: Sequence[Trace], evaluators: Sequence[Evaluator],
         return None
     S = np.array([[t.features[f] for f in FEATURES] for t in with_q], dtype=float)
     xy = layout(space(S, E))
-    labels = cluster(xy)
-    out = summarise(with_q, labels, evaluators, xy)
+    labels, n_main = cluster(xy)
+    out = summarise(with_q, labels, evaluators, xy, n_main)
     out.update({"n_no_question": len(traces) - len(with_q), "xy": xy, "labels": labels,
                 "questions": [t.question for t in with_q]})
     return out
@@ -239,7 +262,7 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertic
 td.num,th.num{text-align:right} tr[data-c]{cursor:pointer} tr[data-c]:hover,tr.on{background:color-mix(in srgb,var(--accent) 12%,transparent)}
 </style></head><body><main>
 <h1>Trace map, __TITLE__</h1>
-<p>Each dot is a trace. Similar traces sit close together, numbers mark clusters, and rings are traces in no cluster. Hover a dot to see its question. Click a row to zoom to its cluster, drag to move around, and pinch or hold Ctrl and scroll to zoom.</p>
+<p>Each dot is a trace. Similar traces sit close together, numbers mark clusters, and rings are traces unlike any cluster. Hover a dot to see its question. Click a row to zoom to its cluster, drag to move around, and pinch or hold Ctrl and scroll to zoom.</p>
 <div class="bar"><button id="out" aria-label="Zoom out">&minus;</button><button id="in" aria-label="Zoom in">+</button><button id="all">Show all</button></div>
 <div class="wrap"><canvas id="map" aria-label="Trace map"></canvas><div id="tip" hidden></div></div>
 <div class="tbl"><table><thead><tr><th>Cluster</th><th class="num">Traces</th><th class="num">Share</th><th class="num">Scored</th><th>Keywords</th><th>How the agent handled it</th></tr></thead><tbody id="rows"></tbody></table></div>
@@ -275,11 +298,12 @@ function draw(){
     if(p[2]<0){ctx.strokeStyle=on===-1?accent:ring;ctx.globalAlpha=on===null||on===-1?0.7:0.25;ctx.lineWidth=1;ctx.stroke()}
     else{ctx.fillStyle=p[2]===on?accent:point;ctx.globalAlpha=on===null||p[2]===on?0.8:0.25;ctx.fill()}
     ctx.globalAlpha=1}
-  // cluster numbers, largest first; a label that would overlap one already drawn moves up or down, or waits for a closer zoom
+  // cluster numbers just above each cluster's middle, so a stack of identical traces stays visible, largest first;
+  // a label that would overlap one already drawn moves further up or down, or waits for a closer zoom
   ctx.font='600 13px system-ui,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
   const placed=[];
   for(const c of D.clusters){if(c.id<0)continue;const x=sx(c.cx);
-    for(const off of [0,-16,16,-32,32]){const y=sy(c.cy)+off,w=ctx.measureText(c.id).width+6;
+    for(const off of [-12,12,-28,28,-44,44]){const y=sy(c.cy)+off,w=ctx.measureText(c.id).width+6;
       if(x<0||x>W||y<8||y>H-8)break;
       if(placed.some(b=>Math.abs(b[0]-x)<(b[2]+w)/2&&Math.abs(b[1]-y)<15))continue;
       placed.push([x,y,w]);ctx.lineWidth=3;ctx.strokeStyle=css('--surface');ctx.strokeText(c.id,x,y);
@@ -292,7 +316,7 @@ cv.addEventListener('pointerup',e=>{drag=null;cv.classList.remove('drag')});
 cv.addEventListener('pointermove',e=>{const [X,Y]=local(e);
   if(drag){const s=base()*V.k;V.mx-=(X-drag[0])/s;V.my+=(Y-drag[1])/s;drag=[X,Y];redraw();return}
   const p=near(X,Y);if(!p){tip.hidden=true;return}const c=D.clusters.find(c=>c.id===p[2]);
-  tip.textContent='';const h=document.createElement('strong');h.textContent=p[2]<0?'In no cluster':'Cluster '+p[2]+(c&&c.keywords?', '+c.keywords:'');
+  tip.textContent='';const h=document.createElement('strong');h.textContent=p[2]<0?'Unlike any cluster':'Cluster '+p[2]+(c&&c.small?' (small)':'')+(c&&c.keywords?', '+c.keywords:'');
   const t=document.createElement('div');t.textContent=p[3];tip.append(h,t);tip.hidden=false;
   tip.style.left=Math.max(0,Math.min(p[0]+12,W-330))+'px';tip.style.top=(p[1]>H-120?p[1]-12-tip.offsetHeight:p[1]+12)+'px'});
 cv.addEventListener('pointerleave',()=>{tip.hidden=true});
@@ -303,7 +327,7 @@ document.getElementById('out').onclick=()=>zoomAt(1/1.6,W/2,H/2);
 document.getElementById('all').onclick=showAll;
 const tb=document.getElementById('rows');
 for(const c of D.clusters){const tr=document.createElement('tr');tr.dataset.c=c.id;
-  for(const [v,cls] of [[c.id<0?'None':c.id,''],[c.n.toLocaleString(),'num'],[c.share,'num'],[c.scored.toLocaleString(),'num'],[c.keywords,''],[c.behaviour,'']]){
+  for(const [v,cls] of [[c.id<0?'None':c.small?c.id+' (small)':c.id,''],[c.n.toLocaleString(),'num'],[c.share,'num'],[c.scored.toLocaleString(),'num'],[c.keywords,''],[c.behaviour,'']]){
     const td=document.createElement('td');td.textContent=v;if(cls)td.className=cls;tr.append(td)}
   tr.addEventListener('mouseenter',()=>{hover=c.id;redraw()});
   tr.addEventListener('mouseleave',()=>{hover=null;redraw()});
@@ -323,7 +347,7 @@ def write_html(m: dict, path, title: str) -> None:
     for c in m["clusters"]:
         idx = labels == c["id"]
         cx, cy = (np.median(xy[idx], axis=0) if idx.any() else (0.0, 0.0))
-        clusters.append({"id": c["id"], "n": c["n"], "share": f"{100 * c['share']:.0f}%", "scored": c["scored"],
+        clusters.append({"id": c["id"], "small": c["small"], "n": c["n"], "share": f"{100 * c['share']:.0f}%", "scored": c["scored"],
                          "keywords": ", ".join(c["keywords"]), "behaviour": c["behaviour"],
                          "cx": round(float(cx), 4), "cy": round(float(cy), 4)})
     points = [[round(float(x), 4), round(float(y), 4), int(lab), q[:160]]

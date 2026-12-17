@@ -145,8 +145,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nSent {q['by_rank']} traces by fail score and {q['at_random']} at random to the '{q['queue']}' queue")
     if trace_map:
         n_out = next((c["n"] for c in trace_map["clusters"] if c["id"] == -1), 0)
-        n_clusters = sum(c["id"] != -1 for c in trace_map["clusters"])
-        print(f"\nMapped {trace_map['n']:,} traces into {n_clusters} clusters, with {n_out:,} in no cluster. "
+        n_small = sum(c["small"] for c in trace_map["clusters"])
+        n_clusters = sum(c["id"] != -1 for c in trace_map["clusters"]) - n_small
+        print(f"\nMapped {trace_map['n']:,} traces into {n_clusters} clusters and {n_small} small groups, with "
+              f"{n_out:,} unlike any of them. "
               f"Map written to {map_path}")
     elif args.map:
         print("\nToo few traces with a question to draw a map.")

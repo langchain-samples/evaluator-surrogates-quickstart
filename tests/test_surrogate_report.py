@@ -212,7 +212,7 @@ def test_build_maps_separate_groups(tmp_path):
         return np.eye(3)[groups] * 5 + rng.normal(scale=0.1, size=(len(texts), 3))
 
     m = tracemap.build(traces, [("correct", True, 0.5)], embed_fn=fake_embed)
-    named = [c for c in m["clusters"] if c["id"] != -1]
+    named = [c for c in m["clusters"] if c["id"] != -1 and not c["small"]]
     assert len(named) >= 3 and sum(c["n"] for c in named) >= 0.8 * len(traces)
     path = tmp_path / "map.html"
     tracemap.write_html(m, path, "test <project>")
@@ -220,3 +220,22 @@ def test_build_maps_separate_groups(tmp_path):
     assert "Trace map, test &lt;project&gt;" in page and '"clusters"' in page
     assert "## Trace map" in map_section(m, "map.html") and "correct fails" in map_section(m, "map.html")
     assert "Too few" in map_section(None, "map.html")
+
+
+def test_cluster_keeps_small_tight_groups_apart_from_anomalies():
+    from surrogate_report.tracemap import cluster
+    rng = np.random.default_rng(2)
+    big = [rng.normal(loc=c, scale=0.5, size=(300, 2)) for c in ((0, 0), (20, 0), (0, 20))]
+    tight = [rng.normal(loc=c, scale=0.05, size=(15, 2)) for c in ((40, 40), (-30, 30))]  # under 2% each
+    lone = rng.uniform(-100, 100, size=(6, 2)) + np.array([[200, 200]])  # far from everything and each other
+    labels, n_main = cluster(np.vstack(big + tight + [lone]))
+    assert n_main == 3 and sorted(np.bincount(labels[labels > 0])[1:4].tolist()) == [300, 300, 300]
+    small = labels[900:930]
+    assert set(small[:15].tolist()) == {small[0]} and set(small[15:].tolist()) == {small[15]}  # one group each
+    assert small[0] > n_main and small[15] > n_main and small[0] != small[15]
+    assert (labels[930:] == -1).all()
+
+
+def test_a_small_share_does_not_read_as_none():
+    from surrogate_report.report import _pct
+    assert _pct(0) == "0%" and _pct(3 / 5314) == "under 1%" and _pct(0.012) == "1%"
